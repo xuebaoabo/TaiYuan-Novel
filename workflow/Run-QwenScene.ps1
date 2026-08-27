@@ -8,6 +8,9 @@ param(
     [string]$Volume = "V01",
     [string]$Model = "",
     [string]$ContextFile = "",
+    [string]$RevisionFile = "",
+    [string]$BaseDraftFile = "",
+    [int]$RevisionRound = 0,
     [int]$NumCtx = 65536,
     [double]$Temperature = 0.7,
     [double]$TopP = 0.8,
@@ -26,13 +29,35 @@ $CharactersPath = Join-Path $RepoRoot "canon\CHARACTERS.md"
 $TaskPath = Join-Path $RepoRoot ("tasks\{0}\{1}.md" -f $Volume, $Chapter)
 $PromptPath = Join-Path $PSScriptRoot "QWEN_SYSTEM_PROMPT.txt"
 $OutputDir = Join-Path $RepoRoot ("qwen_output\{0}" -f $Volume)
-$OutputPath = Join-Path $OutputDir ("{0}_S{1}.md" -f $Chapter, $Scene)
-$MetaPath = Join-Path $OutputDir ("{0}_S{1}.meta.json" -f $Chapter, $Scene)
+
+$OutputStem = if ($RevisionRound -gt 0) {
+    "{0}_S{1}_R{2}" -f $Chapter, $Scene, $RevisionRound
+}
+else {
+    "{0}_S{1}" -f $Chapter, $Scene
+}
+
+$OutputPath = Join-Path $OutputDir ("{0}.md" -f $OutputStem)
+$MetaPath = Join-Path $OutputDir ("{0}.meta.json" -f $OutputStem)
 
 foreach ($Path in @($CanonPath, $CharactersPath, $TaskPath, $PromptPath)) {
     if (-not (Test-Path $Path)) {
         throw "Required file not found: $Path"
     }
+}
+
+function Resolve-RepoPath {
+    param([string]$PathValue)
+
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        return ""
+    }
+
+    if ([System.IO.Path]::IsPathRooted($PathValue)) {
+        return $PathValue
+    }
+
+    return (Join-Path $RepoRoot $PathValue)
 }
 
 try {
@@ -105,12 +130,7 @@ else {
 
 $Context = ""
 if ($ContextFile) {
-    $ResolvedContext = if ([System.IO.Path]::IsPathRooted($ContextFile)) {
-        $ContextFile
-    }
-    else {
-        Join-Path $RepoRoot $ContextFile
-    }
+    $ResolvedContext = Resolve-RepoPath $ContextFile
 
     if (-not (Test-Path $ResolvedContext)) {
         throw "Context file not found: $ResolvedContext"
@@ -120,6 +140,36 @@ if ($ContextFile) {
     if ($Context.Length -gt 5000) {
         $Context = $Context.Substring($Context.Length - 5000)
     }
+}
+
+$RevisionText = ""
+$BaseDraft = ""
+$ResolvedRevisionFile = ""
+$ResolvedBaseDraftFile = ""
+
+if ($RevisionFile) {
+    if ($RevisionRound -lt 1) {
+        throw "RevisionFile requires RevisionRound >= 1."
+    }
+    if ([string]::IsNullOrWhiteSpace($BaseDraftFile)) {
+        throw "RevisionFile requires BaseDraftFile."
+    }
+
+    $ResolvedRevisionFile = Resolve-RepoPath $RevisionFile
+    $ResolvedBaseDraftFile = Resolve-RepoPath $BaseDraftFile
+
+    if (-not (Test-Path $ResolvedRevisionFile)) {
+        throw "Revision file not found: $ResolvedRevisionFile"
+    }
+    if (-not (Test-Path $ResolvedBaseDraftFile)) {
+        throw "Base draft file not found: $ResolvedBaseDraftFile"
+    }
+
+    $RevisionText = [System.IO.File]::ReadAllText($ResolvedRevisionFile, $Utf8)
+    $BaseDraft = [System.IO.File]::ReadAllText($ResolvedBaseDraftFile, $Utf8)
+}
+elseif ($RevisionRound -gt 0 -or $BaseDraftFile) {
+    throw "RevisionRound/BaseDraftFile cannot be used without RevisionFile."
 }
 
 $UserPrompt = [string]@"
@@ -141,6 +191,19 @@ if ($Context) {
 ===== PREVIOUS APPROVED CONTEXT =====
 Use this only for continuity of position, tone, and state. Do not repeat it at length.
 $Context
+"@
+}
+
+if ($RevisionText) {
+    $UserPrompt += [string]@"
+
+===== ORIGINAL DRAFT TO REVISE =====
+$BaseDraft
+
+===== REVISION INSTRUCTIONS =====
+$RevisionText
+
+This is a revision pass. Produce a complete replacement draft for the current scene. Preserve valid material only when it still satisfies the current scene task, canon, and revision instructions. Do not explain the changes. Output prose only.
 "@
 }
 
@@ -182,6 +245,11 @@ Write-Host "Context       : $NumCtx"
 Write-Host "Temperature   : $Temperature"
 Write-Host "TopP / TopK   : $TopP / $TopK"
 Write-Host "RepeatPenalty : $RepeatPenalty"
+if ($RevisionText) {
+    Write-Host "Revision      : R$RevisionRound"
+    Write-Host "Base draft    : $ResolvedBaseDraftFile"
+    Write-Host "Review file   : $ResolvedRevisionFile"
+}
 
 $StartedAt = Get-Date
 try {
@@ -209,6 +277,9 @@ $Meta = [ordered]@{
     chapter = $Chapter
     scene = $Scene
     scene_heading = $SceneHeading
+    revision_round = $RevisionRound
+    revision_file = $ResolvedRevisionFile
+    base_draft_file = $ResolvedBaseDraftFile
     model = $Model
     parameter_size = $ModelInfo.details.parameter_size
     quantization = $ModelInfo.details.quantization_level
