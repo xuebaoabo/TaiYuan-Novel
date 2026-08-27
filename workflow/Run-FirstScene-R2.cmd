@@ -16,11 +16,37 @@ set EXITCODE=%ERRORLEVEL%
 echo.
 if not "%EXITCODE%"=="0" (
     echo Run failed. Please copy the error output and send it to ChatGPT.
-) else (
-    echo Run finished successfully.
-    echo Output: qwen_output\V01\C001_S1_R2.md
-    echo Meta  : qwen_output\V01\C001_S1_R2.meta.json
+    echo.
+    pause
+    exit /b %EXITCODE%
 )
+
+echo Run finished successfully.
+echo Output: qwen_output\V01\C001_S1_R2.md
+echo Meta  : qwen_output\V01\C001_S1_R2.meta.json
+echo.
+echo Pushing R2 output to GitHub...
+
+git add "qwen_output/V01/C001_S1_R2.md" "qwen_output/V01/C001_S1_R2.meta.json"
+git commit -m "qwen: C001 scene 1 R2"
+if errorlevel 1 (
+    echo Git commit returned a non-zero code. If there was nothing to commit, this can be ignored; otherwise check the message above.
+)
+
+git push
+if errorlevel 1 (
+    echo.
+    echo Qwen generation succeeded, but git push failed.
+    echo Please send this window to ChatGPT.
+    echo.
+    pause
+    exit /b 1
+)
+
+echo.
+echo R2 output generated and pushed successfully.
+echo Return to ChatGPT and say: review C001 scene 1 R2
+
 echo.
 pause
-exit /b %EXITCODE%
+exit /b 0
