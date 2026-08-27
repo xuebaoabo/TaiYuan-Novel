@@ -81,42 +81,34 @@ $Characters = Get-Content $CharactersPath -Raw -Encoding UTF8
 $TaskAll = Get-Content $TaskPath -Raw -Encoding UTF8
 $SystemPrompt = Get-Content $PromptPath -Raw -Encoding UTF8
 
-# Match top-level scene headings without embedding non-ASCII source text.
-# Example shape: '# <text>1<full-width-colon><text>'
-$SceneHeaderPattern = '(?m)^#\s*[^\r\n]*?(\d+)\s*(?:\uFF1A|:)[^\r\n]*$'
-$AllSceneHeaders = [regex]::Matches($TaskAll, $SceneHeaderPattern)
+# Scene task files use a stable Markdown protocol:
+#   intro block
+#   ---
+#   scene 1 block
+#   ---
+#   scene 2 block
+#   ---
+#   scene 3 block
+# Parse by separator position instead of localized heading text.
+$Blocks = [regex]::Split($TaskAll, '(?m)^\s*---\s*$')
+$SceneBlocks = @(
+    $Blocks |
+        Select-Object -Skip 1 |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+)
 
-$SceneHeaderMatch = $AllSceneHeaders |
-    Where-Object { [int]$_.Groups[1].Value -eq $Scene } |
-    Select-Object -First 1
-
-if (-not $SceneHeaderMatch) {
-    $Detected = $AllSceneHeaders |
-        ForEach-Object { "SceneNumber=" + $_.Groups[1].Value + "; Heading=" + $_.Value.Trim() }
-
-    $DetectedText = if ($Detected.Count -gt 0) {
-        ($Detected -join "`n  - ")
-    }
-    else {
-        "(none detected)"
-    }
-
-    $Preview = (($TaskAll -split "`r?`n") | Select-Object -First 20) -join "`n"
-    throw "Scene $Scene was not found in $TaskPath. Detected top-level scene headings:`n  - $DetectedText`n`nTask preview:`n$Preview"
+if ($Scene -lt 1 -or $Scene -gt $SceneBlocks.Count) {
+    $Preview = (($TaskAll -split "`r?`n") | Select-Object -First 24) -join "`n"
+    throw "Scene $Scene was not found in $TaskPath. Parsed scene block count: $($SceneBlocks.Count).`n`nTask preview:`n$Preview"
 }
 
-$NextSceneHeaderMatch = $AllSceneHeaders |
-    Where-Object { $_.Index -gt $SceneHeaderMatch.Index } |
-    Sort-Object Index |
-    Select-Object -First 1
-
-$SceneStart = $SceneHeaderMatch.Index
-if ($NextSceneHeaderMatch) {
-    $SceneEnd = $NextSceneHeaderMatch.Index
-    $SceneTask = $TaskAll.Substring($SceneStart, $SceneEnd - $SceneStart).Trim()
+$SceneTask = $SceneBlocks[$Scene - 1].Trim()
+$SceneHeading = (($SceneTask -split "`r?`n") | Where-Object { $_ -match '^#\s' } | Select-Object -First 1)
+if ([string]::IsNullOrWhiteSpace($SceneHeading)) {
+    $SceneHeading = "Scene $Scene"
 }
 else {
-    $SceneTask = $TaskAll.Substring($SceneStart).Trim()
+    $SceneHeading = $SceneHeading.Trim()
 }
 
 $Context = ""
@@ -193,7 +185,7 @@ Write-Host "Model         : $Model"
 Write-Host "Quantization  : $($ModelInfo.details.quantization_level)"
 Write-Host "Chapter       : $Chapter"
 Write-Host "Scene         : $Scene"
-Write-Host "Scene heading : $($SceneHeaderMatch.Value.Trim())"
+Write-Host "Scene heading : $SceneHeading"
 Write-Host "Context       : $NumCtx"
 Write-Host "Temperature   : $Temperature"
 Write-Host "TopP / TopK   : $TopP / $TopK"
@@ -219,7 +211,7 @@ $Meta = [ordered]@{
     volume = $Volume
     chapter = $Chapter
     scene = $Scene
-    scene_heading = $SceneHeaderMatch.Value.Trim()
+    scene_heading = $SceneHeading
     model = $Model
     parameter_size = $ModelInfo.details.parameter_size
     quantization = $ModelInfo.details.quantization_level
