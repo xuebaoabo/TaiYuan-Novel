@@ -23,7 +23,9 @@ param(
 
     [double]$RepeatPenalty = 1.05,
 
-    [int]$NumPredict = 2200
+    [int]$NumPredict = 2200,
+
+    [string]$OllamaBaseUrl = "http://127.0.0.1:11434"
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,23 +45,30 @@ foreach ($Path in @($CanonPath, $CharactersPath, $TaskPath)) {
 }
 
 try {
-    $Tags = Invoke-RestMethod -Method Get -Uri "http://localhost:11434/api/tags"
+    $Tags = Invoke-RestMethod -Method Get -Uri "$OllamaBaseUrl/api/tags"
 }
 catch {
-    throw "Cannot connect to Ollama at http://localhost:11434. Start Ollama first."
+    throw "Cannot connect to Ollama at $OllamaBaseUrl. Confirm Ollama is running and port 11434 is listening."
 }
 
 if ([string]::IsNullOrWhiteSpace($Model)) {
+    # 优先匹配用户当前实际使用的模型标签。
     $Match = $Tags.models |
-        Where-Object {
-            $_.name -match '(?i)qwen3.*30b.*a3b.*instruct.*2507' -or
-            $_.model -match '(?i)qwen3.*30b.*a3b.*instruct.*2507'
-        } |
+        Where-Object { $_.name -eq 'qwen3:30b-instruct' -or $_.model -eq 'qwen3:30b-instruct' } |
         Select-Object -First 1
 
     if (-not $Match) {
+        $Match = $Tags.models |
+            Where-Object {
+                $_.name -match '(?i)qwen3.*30b.*instruct' -or
+                $_.model -match '(?i)qwen3.*30b.*instruct'
+            } |
+            Select-Object -First 1
+    }
+
+    if (-not $Match) {
         $Available = ($Tags.models | ForEach-Object { $_.name }) -join "`n  - "
-        throw "Could not auto-detect Qwen3-30B-A3B-Instruct-2507 in Ollama. Run 'ollama list' and pass the exact tag with -Model. Available models:`n  - $Available"
+        throw "Could not auto-detect the local Qwen 30B Instruct model. Run 'ollama list' and pass the exact tag with -Model. Available models:`n  - $Available"
     }
 
     $Model = $Match.name
@@ -69,7 +78,7 @@ $ShowPayload = @{ model = $Model } | ConvertTo-Json
 try {
     $ModelInfo = Invoke-RestMethod `
         -Method Post `
-        -Uri "http://localhost:11434/api/show" `
+        -Uri "$OllamaBaseUrl/api/show" `
         -ContentType "application/json; charset=utf-8" `
         -Body ([System.Text.Encoding]::UTF8.GetBytes($ShowPayload))
 }
@@ -185,6 +194,7 @@ $Payload = @{
 $Json = $Payload | ConvertTo-Json -Depth 8
 
 Write-Host "Running local Qwen..." -ForegroundColor Cyan
+Write-Host "Ollama        : $OllamaBaseUrl"
 Write-Host "Model         : $Model"
 Write-Host "Quantization  : $($ModelInfo.details.quantization_level)"
 Write-Host "Chapter       : $Chapter"
@@ -197,7 +207,7 @@ Write-Host "RepeatPenalty : $RepeatPenalty"
 $StartedAt = Get-Date
 $Response = Invoke-RestMethod `
     -Method Post `
-    -Uri "http://localhost:11434/api/chat" `
+    -Uri "$OllamaBaseUrl/api/chat" `
     -ContentType "application/json; charset=utf-8" `
     -Body ([System.Text.Encoding]::UTF8.GetBytes($Json))
 $FinishedAt = Get-Date
@@ -217,6 +227,7 @@ $Meta = [ordered]@{
     model = $Model
     parameter_size = $ModelInfo.details.parameter_size
     quantization = $ModelInfo.details.quantization_level
+    ollama_base_url = $OllamaBaseUrl
     num_ctx = $NumCtx
     temperature = $Temperature
     top_p = $TopP
