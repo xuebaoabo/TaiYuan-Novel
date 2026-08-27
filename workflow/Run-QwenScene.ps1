@@ -81,7 +81,7 @@ $Characters = Get-Content $CharactersPath -Raw -Encoding UTF8
 $TaskAll = Get-Content $TaskPath -Raw -Encoding UTF8
 $SystemPrompt = Get-Content $PromptPath -Raw -Encoding UTF8
 
-# Match top-level scene headings without embedding any non-ASCII source text.
+# Match top-level scene headings without embedding non-ASCII source text.
 # Example shape: '# <text>1<full-width-colon><text>'
 $SceneHeaderPattern = '(?m)^#\s*[^\r\n]*?(\d+)\s*(?:\uFF1A|:)[^\r\n]*$'
 $AllSceneHeaders = [regex]::Matches($TaskAll, $SceneHeaderPattern)
@@ -101,7 +101,8 @@ if (-not $SceneHeaderMatch) {
         "(none detected)"
     }
 
-    throw "Scene $Scene was not found in $TaskPath. Detected top-level scene headings:`n  - $DetectedText"
+    $Preview = (($TaskAll -split "`r?`n") | Select-Object -First 20) -join "`n"
+    throw "Scene $Scene was not found in $TaskPath. Detected top-level scene headings:`n  - $DetectedText`n`nTask preview:`n$Preview"
 }
 
 $NextSceneHeaderMatch = $AllSceneHeaders |
