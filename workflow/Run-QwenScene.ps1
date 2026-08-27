@@ -61,10 +61,10 @@ if ([string]::IsNullOrWhiteSpace($Model)) {
         throw "Could not auto-detect the local Qwen 30B Instruct model. Run 'ollama list' and pass the exact tag with -Model. Available models:`n  - $Available"
     }
 
-    $Model = $Match.name
+    $Model = [string]$Match.name
 }
 
-$ShowPayload = @{ model = $Model } | ConvertTo-Json
+$ShowPayload = @{ model = [string]$Model } | ConvertTo-Json
 try {
     $ModelInfo = Invoke-RestMethod `
         -Method Post `
@@ -76,20 +76,12 @@ catch {
     throw "Ollama model '$Model' was not found. Run 'ollama list' and pass the exact tag with -Model."
 }
 
-$Canon = Get-Content $CanonPath -Raw -Encoding UTF8
-$Characters = Get-Content $CharactersPath -Raw -Encoding UTF8
-$TaskAll = Get-Content $TaskPath -Raw -Encoding UTF8
-$SystemPrompt = Get-Content $PromptPath -Raw -Encoding UTF8
+$Utf8 = New-Object System.Text.UTF8Encoding($false)
+$Canon = [System.IO.File]::ReadAllText($CanonPath, $Utf8)
+$Characters = [System.IO.File]::ReadAllText($CharactersPath, $Utf8)
+$TaskAll = [System.IO.File]::ReadAllText($TaskPath, $Utf8)
+$SystemPrompt = [System.IO.File]::ReadAllText($PromptPath, $Utf8)
 
-# Scene task files use a stable Markdown protocol:
-#   intro block
-#   ---
-#   scene 1 block
-#   ---
-#   scene 2 block
-#   ---
-#   scene 3 block
-# Parse by separator position instead of localized heading text.
 $Blocks = [regex]::Split($TaskAll, '(?m)^\s*---\s*$')
 $SceneBlocks = @(
     $Blocks |
@@ -102,13 +94,13 @@ if ($Scene -lt 1 -or $Scene -gt $SceneBlocks.Count) {
     throw "Scene $Scene was not found in $TaskPath. Parsed scene block count: $($SceneBlocks.Count).`n`nTask preview:`n$Preview"
 }
 
-$SceneTask = $SceneBlocks[$Scene - 1].Trim()
+$SceneTask = [string]$SceneBlocks[$Scene - 1].Trim()
 $SceneHeading = (($SceneTask -split "`r?`n") | Where-Object { $_ -match '^#\s' } | Select-Object -First 1)
 if ([string]::IsNullOrWhiteSpace($SceneHeading)) {
     $SceneHeading = "Scene $Scene"
 }
 else {
-    $SceneHeading = $SceneHeading.Trim()
+    $SceneHeading = [string]$SceneHeading.Trim()
 }
 
 $Context = ""
@@ -124,13 +116,13 @@ if ($ContextFile) {
         throw "Context file not found: $ResolvedContext"
     }
 
-    $Context = Get-Content $ResolvedContext -Raw -Encoding UTF8
+    $Context = [System.IO.File]::ReadAllText($ResolvedContext, $Utf8)
     if ($Context.Length -gt 5000) {
         $Context = $Context.Substring($Context.Length - 5000)
     }
 }
 
-$UserPrompt = @"
+$UserPrompt = [string]@"
 Use the following canon and character files only as constraints. Do not summarize or copy them into the prose.
 
 ===== PROJECT CANON =====
@@ -144,7 +136,7 @@ $SceneTask
 "@
 
 if ($Context) {
-    $UserPrompt += @"
+    $UserPrompt += [string]@"
 
 ===== PREVIOUS APPROVED CONTEXT =====
 Use this only for continuity of position, tone, and state. Do not repeat it at length.
@@ -152,21 +144,20 @@ $Context
 "@
 }
 
-$Payload = @{
-    model = $Model
+if ($SystemPrompt -isnot [string]) {
+    throw "System prompt is not a string. Actual type: $($SystemPrompt.GetType().FullName)"
+}
+if ($UserPrompt -isnot [string]) {
+    throw "User prompt is not a string. Actual type: $($UserPrompt.GetType().FullName)"
+}
+
+$Payload = [ordered]@{
+    model = [string]$Model
+    system = [string]$SystemPrompt
+    prompt = [string]$UserPrompt
     stream = $false
     keep_alive = "10m"
-    messages = @(
-        @{
-            role = "system"
-            content = $SystemPrompt
-        },
-        @{
-            role = "user"
-            content = $UserPrompt
-        }
-    )
-    options = @{
+    options = [ordered]@{
         temperature = $Temperature
         top_p = $TopP
         top_k = $TopK
@@ -177,10 +168,11 @@ $Payload = @{
     }
 }
 
-$Json = $Payload | ConvertTo-Json -Depth 8
+$Json = $Payload | ConvertTo-Json -Depth 6
 
 Write-Host "Running local Qwen..." -ForegroundColor Cyan
 Write-Host "Ollama        : $OllamaBaseUrl"
+Write-Host "API           : /api/generate"
 Write-Host "Model         : $Model"
 Write-Host "Quantization  : $($ModelInfo.details.quantization_level)"
 Write-Host "Chapter       : $Chapter"
@@ -192,20 +184,25 @@ Write-Host "TopP / TopK   : $TopP / $TopK"
 Write-Host "RepeatPenalty : $RepeatPenalty"
 
 $StartedAt = Get-Date
-$Response = Invoke-RestMethod `
-    -Method Post `
-    -Uri "$OllamaBaseUrl/api/chat" `
-    -ContentType "application/json; charset=utf-8" `
-    -Body ([System.Text.Encoding]::UTF8.GetBytes($Json))
+try {
+    $Response = Invoke-RestMethod `
+        -Method Post `
+        -Uri "$OllamaBaseUrl/api/generate" `
+        -ContentType "application/json; charset=utf-8" `
+        -Body ([System.Text.Encoding]::UTF8.GetBytes($Json))
+}
+catch {
+    throw "Ollama generate request failed: $($_.Exception.Message)"
+}
 $FinishedAt = Get-Date
 
-$Content = $Response.message.content
+$Content = [string]$Response.response
 if ([string]::IsNullOrWhiteSpace($Content)) {
     throw "Qwen returned empty content."
 }
 
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
-Set-Content -Path $OutputPath -Value $Content -Encoding UTF8
+[System.IO.File]::WriteAllText($OutputPath, $Content, $Utf8)
 
 $Meta = [ordered]@{
     volume = $Volume
@@ -216,6 +213,7 @@ $Meta = [ordered]@{
     parameter_size = $ModelInfo.details.parameter_size
     quantization = $ModelInfo.details.quantization_level
     ollama_base_url = $OllamaBaseUrl
+    api = "/api/generate"
     num_ctx = $NumCtx
     temperature = $Temperature
     top_p = $TopP
@@ -233,7 +231,8 @@ $Meta = [ordered]@{
     output_file = $OutputPath
 }
 
-$Meta | ConvertTo-Json -Depth 6 | Set-Content -Path $MetaPath -Encoding UTF8
+$MetaJson = $Meta | ConvertTo-Json -Depth 6
+[System.IO.File]::WriteAllText($MetaPath, $MetaJson, $Utf8)
 
 Write-Host ""
 Write-Host "Done." -ForegroundColor Green
