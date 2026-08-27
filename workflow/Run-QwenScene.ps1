@@ -7,9 +7,23 @@ param(
 
     [string]$Volume = "V01",
 
-    [string]$Model = "qwen3:8b",
+    [string]$Model = "",
 
-    [string]$ContextFile = ""
+    [string]$ContextFile = "",
+
+    [int]$NumCtx = 65536,
+
+    [double]$Temperature = 0.7,
+
+    [double]$TopP = 0.8,
+
+    [int]$TopK = 20,
+
+    [double]$MinP = 0.0,
+
+    [double]$RepeatPenalty = 1.05,
+
+    [int]$NumPredict = 2200
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +34,7 @@ $CharactersPath = Join-Path $RepoRoot "canon\CHARACTERS.md"
 $TaskPath = Join-Path $RepoRoot ("tasks\{0}\{1}.md" -f $Volume, $Chapter)
 $OutputDir = Join-Path $RepoRoot ("qwen_output\{0}" -f $Volume)
 $OutputPath = Join-Path $OutputDir ("{0}_S{1}.md" -f $Chapter, $Scene)
+$MetaPath = Join-Path $OutputDir ("{0}_S{1}.meta.json" -f $Chapter, $Scene)
 
 foreach ($Path in @($CanonPath, $CharactersPath, $TaskPath)) {
     if (-not (Test-Path $Path)) {
@@ -28,10 +43,38 @@ foreach ($Path in @($CanonPath, $CharactersPath, $TaskPath)) {
 }
 
 try {
-    Invoke-RestMethod -Method Get -Uri "http://localhost:11434/api/tags" | Out-Null
+    $Tags = Invoke-RestMethod -Method Get -Uri "http://localhost:11434/api/tags"
 }
 catch {
-    throw "Cannot connect to Ollama at http://localhost:11434. Install/start Ollama first."
+    throw "Cannot connect to Ollama at http://localhost:11434. Start Ollama first."
+}
+
+if ([string]::IsNullOrWhiteSpace($Model)) {
+    $Match = $Tags.models |
+        Where-Object {
+            $_.name -match '(?i)qwen3.*30b.*a3b.*instruct.*2507' -or
+            $_.model -match '(?i)qwen3.*30b.*a3b.*instruct.*2507'
+        } |
+        Select-Object -First 1
+
+    if (-not $Match) {
+        $Available = ($Tags.models | ForEach-Object { $_.name }) -join "`n  - "
+        throw "Could not auto-detect Qwen3-30B-A3B-Instruct-2507 in Ollama. Run 'ollama list' and pass the exact tag with -Model. Available models:`n  - $Available"
+    }
+
+    $Model = $Match.name
+}
+
+$ShowPayload = @{ model = $Model } | ConvertTo-Json
+try {
+    $ModelInfo = Invoke-RestMethod `
+        -Method Post `
+        -Uri "http://localhost:11434/api/show" `
+        -ContentType "application/json; charset=utf-8" `
+        -Body ([System.Text.Encoding]::UTF8.GetBytes($ShowPayload))
+}
+catch {
+    throw "Ollama model '$Model' was not found. Run 'ollama list' and pass the exact tag with -Model."
 }
 
 $Canon = Get-Content $CanonPath -Raw -Encoding UTF8
@@ -68,6 +111,7 @@ if ($ContextFile) {
 
     $Context = Get-Content $ResolvedContext -Raw -Encoding UTF8
 
+    # 只取上一场景末尾，避免把整个历史正文不断叠加进上下文。
     if ($Context.Length -gt 5000) {
         $Context = $Context.Substring($Context.Length - 5000)
     }
@@ -87,6 +131,8 @@ $SystemPrompt = @"
 6. 彼岸之隙不是传统系统，不得自行添加任务、积分、商城、奖励、面板等功能。
 7. 只输出小说正文，不输出分析、大纲、创作说明、设定解释或“以下是正文”等提示语。
 8. 只写当前场景，不提前写下一场景内容。
+9. 避免反复使用同一种句式、比喻和总结句；不要为了华丽而堆砌形容词。
+10. 若多个约束同时存在，以“当前场景任务 > 人物设定 > Project Canon”的具体程度执行；任何内容都不得违反 Project Canon。
 "@
 
 $UserPrompt = @"
@@ -114,7 +160,6 @@ $Context
 $Payload = @{
     model = $Model
     stream = $false
-    think = $false
     keep_alive = "10m"
     messages = @(
         @{
@@ -127,25 +172,35 @@ $Payload = @{
         }
     )
     options = @{
-        temperature = 0.85
-        top_p = 0.9
-        repeat_penalty = 1.05
-        num_ctx = 32768
+        temperature = $Temperature
+        top_p = $TopP
+        top_k = $TopK
+        min_p = $MinP
+        repeat_penalty = $RepeatPenalty
+        num_ctx = $NumCtx
+        num_predict = $NumPredict
     }
 }
 
 $Json = $Payload | ConvertTo-Json -Depth 8
 
 Write-Host "Running local Qwen..." -ForegroundColor Cyan
-Write-Host "Model   : $Model"
-Write-Host "Chapter : $Chapter"
-Write-Host "Scene   : $Scene"
+Write-Host "Model         : $Model"
+Write-Host "Quantization  : $($ModelInfo.details.quantization_level)"
+Write-Host "Chapter       : $Chapter"
+Write-Host "Scene         : $Scene"
+Write-Host "Context       : $NumCtx"
+Write-Host "Temperature   : $Temperature"
+Write-Host "TopP / TopK   : $TopP / $TopK"
+Write-Host "RepeatPenalty : $RepeatPenalty"
 
+$StartedAt = Get-Date
 $Response = Invoke-RestMethod `
     -Method Post `
     -Uri "http://localhost:11434/api/chat" `
     -ContentType "application/json; charset=utf-8" `
     -Body ([System.Text.Encoding]::UTF8.GetBytes($Json))
+$FinishedAt = Get-Date
 
 $Content = $Response.message.content
 if ([string]::IsNullOrWhiteSpace($Content)) {
@@ -155,8 +210,35 @@ if ([string]::IsNullOrWhiteSpace($Content)) {
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 Set-Content -Path $OutputPath -Value $Content -Encoding UTF8
 
-Write-Host "" 
+$Meta = [ordered]@{
+    volume = $Volume
+    chapter = $Chapter
+    scene = $Scene
+    model = $Model
+    parameter_size = $ModelInfo.details.parameter_size
+    quantization = $ModelInfo.details.quantization_level
+    num_ctx = $NumCtx
+    temperature = $Temperature
+    top_p = $TopP
+    top_k = $TopK
+    min_p = $MinP
+    repeat_penalty = $RepeatPenalty
+    num_predict = $NumPredict
+    started_at = $StartedAt.ToString("o")
+    finished_at = $FinishedAt.ToString("o")
+    elapsed_seconds = [math]::Round(($FinishedAt - $StartedAt).TotalSeconds, 2)
+    prompt_eval_count = $Response.prompt_eval_count
+    eval_count = $Response.eval_count
+    prompt_eval_duration_ns = $Response.prompt_eval_duration
+    eval_duration_ns = $Response.eval_duration
+    output_file = $OutputPath
+}
+
+$Meta | ConvertTo-Json -Depth 6 | Set-Content -Path $MetaPath -Encoding UTF8
+
+Write-Host ""
 Write-Host "Done." -ForegroundColor Green
-Write-Host "Output: $OutputPath" -ForegroundColor Green
+Write-Host "Output : $OutputPath" -ForegroundColor Green
+Write-Host "Meta   : $MetaPath" -ForegroundColor Green
 Write-Host ""
 Write-Host "Next: submit this Qwen output to ChatGPT for review. ChatGPT should review it, not rewrite it directly." -ForegroundColor Yellow
