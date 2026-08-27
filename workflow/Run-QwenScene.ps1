@@ -90,19 +90,41 @@ $Canon = Get-Content $CanonPath -Raw -Encoding UTF8
 $Characters = Get-Content $CharactersPath -Raw -Encoding UTF8
 $TaskAll = Get-Content $TaskPath -Raw -Encoding UTF8
 
-$SceneMarker = "# 场景$Scene"
-$SceneStart = $TaskAll.IndexOf($SceneMarker)
-if ($SceneStart -lt 0) {
-    throw "Scene $Scene was not found in $TaskPath"
+# Robust scene parsing. Supports headings such as:
+#   # 场景1：意识归来
+#   ## 场景 1: 意识归来
+# and does not depend on an exact literal marker.
+$SceneHeaderPattern = "(?m)^#{1,6}\s*场景\s*$Scene(?:\s*[:：\-—]\s*[^\r\n]*)?\s*$"
+$SceneHeaderMatch = [regex]::Match($TaskAll, $SceneHeaderPattern)
+
+if (-not $SceneHeaderMatch.Success) {
+    $DetectedHeadings = [regex]::Matches($TaskAll, "(?m)^#{1,6}\s*场景[^\r\n]*$") |
+        ForEach-Object { $_.Value.Trim() }
+
+    $HeadingText = if ($DetectedHeadings.Count -gt 0) {
+        ($DetectedHeadings -join "`n  - ")
+    }
+    else {
+        "(none detected)"
+    }
+
+    throw "Scene $Scene was not found in $TaskPath. Detected scene headings:`n  - $HeadingText"
 }
 
-$TaskFromScene = $TaskAll.Substring($SceneStart)
-$NextSceneMatch = [regex]::Match($TaskFromScene, "(?ms)\r?\n---\r?\n# 场景\d+")
-if ($NextSceneMatch.Success) {
-    $SceneTask = $TaskFromScene.Substring(0, $NextSceneMatch.Index)
+$SceneStart = $SceneHeaderMatch.Index
+$AfterCurrentHeader = $SceneHeaderMatch.Index + $SceneHeaderMatch.Length
+$RemainingTask = $TaskAll.Substring($AfterCurrentHeader)
+$NextSceneHeaderMatch = [regex]::Match(
+    $RemainingTask,
+    "(?m)^#{1,6}\s*场景\s*\d+(?:\s*[:：\-—]\s*[^\r\n]*)?\s*$"
+)
+
+if ($NextSceneHeaderMatch.Success) {
+    $SceneEnd = $AfterCurrentHeader + $NextSceneHeaderMatch.Index
+    $SceneTask = $TaskAll.Substring($SceneStart, $SceneEnd - $SceneStart).Trim()
 }
 else {
-    $SceneTask = $TaskFromScene
+    $SceneTask = $TaskAll.Substring($SceneStart).Trim()
 }
 
 $Context = ""
