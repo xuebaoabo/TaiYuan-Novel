@@ -6,25 +6,15 @@ param(
     [int]$Scene,
 
     [string]$Volume = "V01",
-
     [string]$Model = "",
-
     [string]$ContextFile = "",
-
     [int]$NumCtx = 65536,
-
     [double]$Temperature = 0.7,
-
     [double]$TopP = 0.8,
-
     [int]$TopK = 20,
-
     [double]$MinP = 0.0,
-
     [double]$RepeatPenalty = 1.05,
-
     [int]$NumPredict = 2200,
-
     [string]$OllamaBaseUrl = "http://127.0.0.1:11434"
 )
 
@@ -34,11 +24,12 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $CanonPath = Join-Path $RepoRoot "canon\PROJECT_CANON.md"
 $CharactersPath = Join-Path $RepoRoot "canon\CHARACTERS.md"
 $TaskPath = Join-Path $RepoRoot ("tasks\{0}\{1}.md" -f $Volume, $Chapter)
+$PromptPath = Join-Path $PSScriptRoot "QWEN_SYSTEM_PROMPT.txt"
 $OutputDir = Join-Path $RepoRoot ("qwen_output\{0}" -f $Volume)
 $OutputPath = Join-Path $OutputDir ("{0}_S{1}.md" -f $Chapter, $Scene)
 $MetaPath = Join-Path $OutputDir ("{0}_S{1}.meta.json" -f $Chapter, $Scene)
 
-foreach ($Path in @($CanonPath, $CharactersPath, $TaskPath)) {
+foreach ($Path in @($CanonPath, $CharactersPath, $TaskPath, $PromptPath)) {
     if (-not (Test-Path $Path)) {
         throw "Required file not found: $Path"
     }
@@ -52,7 +43,6 @@ catch {
 }
 
 if ([string]::IsNullOrWhiteSpace($Model)) {
-    # 优先匹配用户当前实际使用的模型标签。
     $Match = $Tags.models |
         Where-Object { $_.name -eq 'qwen3:30b-instruct' -or $_.model -eq 'qwen3:30b-instruct' } |
         Select-Object -First 1
@@ -89,38 +79,39 @@ catch {
 $Canon = Get-Content $CanonPath -Raw -Encoding UTF8
 $Characters = Get-Content $CharactersPath -Raw -Encoding UTF8
 $TaskAll = Get-Content $TaskPath -Raw -Encoding UTF8
+$SystemPrompt = Get-Content $PromptPath -Raw -Encoding UTF8
 
-# Robust scene parsing. Supports headings such as:
-#   # 场景1：意识归来
-#   ## 场景 1: 意识归来
-# and does not depend on an exact literal marker.
-$SceneHeaderPattern = "(?m)^#{1,6}\s*场景\s*$Scene(?:\s*[:：\-—]\s*[^\r\n]*)?\s*$"
-$SceneHeaderMatch = [regex]::Match($TaskAll, $SceneHeaderPattern)
+# Match top-level scene headings without embedding any non-ASCII source text.
+# Example shape: '# <text>1<full-width-colon><text>'
+$SceneHeaderPattern = '(?m)^#\s*[^\r\n]*?(\d+)\s*(?:\uFF1A|:)[^\r\n]*$'
+$AllSceneHeaders = [regex]::Matches($TaskAll, $SceneHeaderPattern)
 
-if (-not $SceneHeaderMatch.Success) {
-    $DetectedHeadings = [regex]::Matches($TaskAll, "(?m)^#{1,6}\s*场景[^\r\n]*$") |
-        ForEach-Object { $_.Value.Trim() }
+$SceneHeaderMatch = $AllSceneHeaders |
+    Where-Object { [int]$_.Groups[1].Value -eq $Scene } |
+    Select-Object -First 1
 
-    $HeadingText = if ($DetectedHeadings.Count -gt 0) {
-        ($DetectedHeadings -join "`n  - ")
+if (-not $SceneHeaderMatch) {
+    $Detected = $AllSceneHeaders |
+        ForEach-Object { "SceneNumber=" + $_.Groups[1].Value + "; Heading=" + $_.Value.Trim() }
+
+    $DetectedText = if ($Detected.Count -gt 0) {
+        ($Detected -join "`n  - ")
     }
     else {
         "(none detected)"
     }
 
-    throw "Scene $Scene was not found in $TaskPath. Detected scene headings:`n  - $HeadingText"
+    throw "Scene $Scene was not found in $TaskPath. Detected top-level scene headings:`n  - $DetectedText"
 }
 
-$SceneStart = $SceneHeaderMatch.Index
-$AfterCurrentHeader = $SceneHeaderMatch.Index + $SceneHeaderMatch.Length
-$RemainingTask = $TaskAll.Substring($AfterCurrentHeader)
-$NextSceneHeaderMatch = [regex]::Match(
-    $RemainingTask,
-    "(?m)^#{1,6}\s*场景\s*\d+(?:\s*[:：\-—]\s*[^\r\n]*)?\s*$"
-)
+$NextSceneHeaderMatch = $AllSceneHeaders |
+    Where-Object { $_.Index -gt $SceneHeaderMatch.Index } |
+    Sort-Object Index |
+    Select-Object -First 1
 
-if ($NextSceneHeaderMatch.Success) {
-    $SceneEnd = $AfterCurrentHeader + $NextSceneHeaderMatch.Index
+$SceneStart = $SceneHeaderMatch.Index
+if ($NextSceneHeaderMatch) {
+    $SceneEnd = $NextSceneHeaderMatch.Index
     $SceneTask = $TaskAll.Substring($SceneStart, $SceneEnd - $SceneStart).Trim()
 }
 else {
@@ -141,33 +132,13 @@ if ($ContextFile) {
     }
 
     $Context = Get-Content $ResolvedContext -Raw -Encoding UTF8
-
-    # 只取上一场景末尾，避免把整个历史正文不断叠加进上下文。
     if ($Context.Length -gt 5000) {
         $Context = $Context.Substring($Context.Length - 5000)
     }
 }
 
-$SystemPrompt = @"
-你是本小说工作流中的正文执行模型。
-
-你的唯一职责：把已经明确的单场景任务写成小说正文。
-
-必须遵守：
-1. 严格遵守 Project Canon、人物设定和当前单场景任务。
-2. 不负责规划下一章或下一场景。
-3. 不得新增关键人物、关键宝物、关键能力、境界、世界规则或长期剧情。
-4. 如果任务没有明确某项重要设定，保持模糊，不要自行补完。
-5. 太元不是现代穿越者，不使用现代网络人物口吻。
-6. 彼岸之隙不是传统系统，不得自行添加任务、积分、商城、奖励、面板等功能。
-7. 只输出小说正文，不输出分析、大纲、创作说明、设定解释或“以下是正文”等提示语。
-8. 只写当前场景，不提前写下一场景内容。
-9. 避免反复使用同一种句式、比喻和总结句；不要为了华丽而堆砌形容词。
-10. 若多个约束同时存在，以“当前场景任务 > 人物设定 > Project Canon”的具体程度执行；任何内容都不得违反 Project Canon。
-"@
-
 $UserPrompt = @"
-下面的 Canon 和人物库只用于约束正文，不要在正文中照抄或集中复述。
+Use the following canon and character files only as constraints. Do not summarize or copy them into the prose.
 
 ===== PROJECT CANON =====
 $Canon
@@ -183,7 +154,7 @@ if ($Context) {
     $UserPrompt += @"
 
 ===== PREVIOUS APPROVED CONTEXT =====
-以下内容仅用于衔接语气、人物位置和前文状态，不得重复大段复述：
+Use this only for continuity of position, tone, and state. Do not repeat it at length.
 $Context
 "@
 }
@@ -221,6 +192,7 @@ Write-Host "Model         : $Model"
 Write-Host "Quantization  : $($ModelInfo.details.quantization_level)"
 Write-Host "Chapter       : $Chapter"
 Write-Host "Scene         : $Scene"
+Write-Host "Scene heading : $($SceneHeaderMatch.Value.Trim())"
 Write-Host "Context       : $NumCtx"
 Write-Host "Temperature   : $Temperature"
 Write-Host "TopP / TopK   : $TopP / $TopK"
@@ -246,6 +218,7 @@ $Meta = [ordered]@{
     volume = $Volume
     chapter = $Chapter
     scene = $Scene
+    scene_heading = $SceneHeaderMatch.Value.Trim()
     model = $Model
     parameter_size = $ModelInfo.details.parameter_size
     quantization = $ModelInfo.details.quantization_level
